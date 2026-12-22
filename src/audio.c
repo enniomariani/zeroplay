@@ -647,9 +647,8 @@ void audio_run(AudioContext *ctx)
                 usleep(VIDEO_AUDIO_DESYNC_EPSILON * 1000000.0);
             } while (!ctx->audio_queue->closed &&
                      (delta > VIDEO_AUDIO_DESYNC_THRESHOLD_MIN));
-
-            ctx->audio_pts = audio_pts;   /* stays RAW — vdec_emit pairs raw vs raw */
         }
+        ctx->audio_pts = pkt->pts;   /* clock maintenance is unconditional */
 
         if (avcodec_send_packet(ctx->codec_ctx, pkt) < 0) {
             audio_pkt_free(audioPkt);

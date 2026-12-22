@@ -696,19 +696,19 @@ static int player_open_video(PlayerContext *p, const char *filename,
             p->audio.volume = opt->vol / 100.0f;
             p->audio_active = 1;
 
-            /* Wire A/V sync gates for BOTH embedded and external audio.
-             * After a seek, the audio side (audio_run's "block while ahead
-             * of video") holds playback until the video pipeline has decoded
-             * to the exact seek target and current_pts is updated — without
-             * this, audio starts playing at the target while video is still
-             * decoding from the landing keyframe. */
-            p->vdec.audio_pts       = &p->audio.audio_pts;
-            p->vdec.video_time_base = 1.0 / 1000000LL;
-            p->vdec.audio_time_base = av_q2d(audio_stream->time_base);
+            if (p->separate_audio) {
+                p->vdec.audio_pts       = &p->audio.audio_pts;
+                p->vdec.video_time_base = 1.0 / 1000000LL;
+                p->vdec.audio_time_base = av_q2d(
+                    p->demux_audio.fmt_ctx->streams[
+                        p->demux_audio.audio_stream_idx]->time_base);
 
-            p->audio.video_pts       = &p->current_pts;
-            p->audio.video_time_base = 1.0 / 1000000LL;
-            p->audio.audio_time_base = av_q2d(audio_stream->time_base);
+                p->audio.video_pts       = &p->current_pts;
+                p->audio.video_time_base = 1.0 / 1000000LL;
+                p->audio.audio_time_base = av_q2d(
+                    p->demux_audio.fmt_ctx->streams[
+                        p->demux_audio.audio_stream_idx]->time_base);
+            }
         }
     }
 
@@ -781,6 +781,14 @@ static void player_seek(PlayerContext *p, int64_t target_us)
 
     vdec_set_seek_target(&p->vdec, target_us);
     p->seek_pending = 1;        // player-level flag, cleared when the seek_result frame is presented
+
+    /* Embedded audio: the sync gates are needed to hold audio back
+     * while video decodes from the seek landing to the target. They are
+     * disarmed again when the seek completes. */
+    if (!p->separate_audio) {
+        p->audio.video_pts = &p->current_pts;
+        p->vdec.audio_pts  = &p->audio.audio_pts;
+    }
 
     if (p->audio_active) audio_flush(&p->audio);
 
@@ -1126,6 +1134,10 @@ static int run_ws_mode(Options *opt)
             drm_present(&drm, 0, frame);
             if (frame->seek_result) {
                 p->seek_pending = 0;
+                if (!p->separate_audio) {
+                    p->audio.video_pts = NULL;   /* steady state: clocks uncoupled */
+                    p->vdec.audio_pts  = NULL;
+                }
                 ws_shared_state_set_position(&shared,
                     (frame->pts_us - p->vdec.stream_start_us) / 1e6);
             }
@@ -1490,6 +1502,29 @@ static int run_control_mode(Options *opt)
 
         p->current_pts = frame->pts_us - p->vdec.stream_start_us;
 
+        /* ---- A/V drift logger (TEMPORARY — remove before merge) ----
+         * lead = audio clock minus video clock, both file-relative — the
+         * exact quantity the audio gate compares. Expect: ~0 at start,
+         * linear rise (device ppm drift), and on the unfixed build a
+         * sawtooth 0..+0.5s once the gate threshold is crossed. */
+        {
+            static int64_t next_log_us = 0;
+            int64_t now = now_us();
+            if (p->audio_active && now >= next_log_us) {
+                next_log_us = now + 1000000;                    /* 1 s cadence */
+                int64_t a_start = p->separate_audio
+                                ? p->demux_audio.audio_start_us
+                                : p->demux.audio_start_us;
+                double audio_s = (av_rescale_q(p->audio.audio_pts,
+                                               p->audio.time_base,
+                                               (AVRational){1, 1000000})
+                                  - a_start) / 1e6;
+                double video_s = p->current_pts / 1e6;
+                fprintf(stderr, "DRIFT audio=%.3f video=%.3f lead=%+.3f\n",
+                        audio_s, video_s, audio_s - video_s);
+            }
+        }
+
         if (p->sub_active) {
             const char *sub = subtitle_get_active(&p->sub, p->current_pts);
             if (sub != p->last_sub_text) {
@@ -1508,6 +1543,12 @@ static int run_control_mode(Options *opt)
             /* target frame is on screen, the seek is complete */
             if (frame->seek_result) {
                 p->seek_pending = 0;
+
+                if (!p->separate_audio) {
+                    p->audio.video_pts = NULL;   /* steady state: clocks uncoupled */
+                    p->vdec.audio_pts  = NULL;
+                }
+
                 printf("seeked %lld\n",
                        (long long)((frame->pts_us - p->vdec.stream_start_us) / 1000));
                 fflush(stdout);
@@ -1807,8 +1848,14 @@ int main(int argc, char *argv[])
              * Normal playback scheduling does not apply to paused seeking. */
             if ((paused && frame->seek_result) || due <= now) {
                 drm_present(&drm, p->output_idx, frame);
-                if (frame->seek_result)
+                if (frame->seek_result){
                     p->seek_pending = 0;
+                    if (!p->separate_audio) {
+                        p->audio.video_pts = NULL;   /* steady state: clocks uncoupled */
+                        p->vdec.audio_pts  = NULL;
+                    }
+                }
+
                 p->held_frame = NULL;
                 if (p->prev_frame)
                     vdec_requeue_frame(&p->vdec, p->prev_frame);
