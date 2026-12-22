@@ -48,7 +48,8 @@ typedef struct {
     int         loop_seamless;
     int         no_audio;
     int         no_downmix;
-    float       vol;
+    float       vols[MAX_FILES];
+    int         vol_count;
     double      start_pos;
     const char *audio_devices[MAX_FILES];
     int         audio_device_count;
@@ -84,7 +85,9 @@ static void print_usage(void)
         "  --recursive             recurse into subdirectories when loading files from a folder\n"
         "  --no-audio              disable audio\n"
         "  --no-downmixing         disable surround to stereo downmix (output as-is)\n"
-        "  --vol n                 initial volume 0-200 (default 100)\n"
+        "  --vol n                 initial volume 0-200 (default 100). Repeat to\n"
+        "                          assign a level per output, in path order; if\n"
+        "                          given once it applies to every output.\n"
         "  --pos n                 start position in seconds (video only)\n"
         "  --audio-device dev      ALSA device (default: auto-detect). Repeat to\n"
         "                          assign a device per output, in path order; if\n"
@@ -103,7 +106,14 @@ static void print_usage(void)
         "  --control               read newline commands on stdin, hold the display\n"
         "                          across clips (no console flash between videos).\n"
         "                          commands: load <path> | loadloop <path> | loadp <path> | loadploop <path> | \n"
-        "                          pause | resume | seek | stop | quit. emits 'ended' on stdout when\n"
+        "                          next | previous | pause | resume | seek | vol <0-200> | mute | unmute |\n"
+        "                          subnext | subprev | subon | suboff | audionext | audioprev | stop |\n"
+        "                          quit. <path> may be a single file or a directory/.m3u/.txt playlist;\n"
+        "                          next/previous navigate it. subnext/subprev cycle embedded subtitle\n"
+        "                          tracks; subon/suboff show/hide them without unloading. audionext/\n"
+        "                          audioprev cycle embedded audio tracks (volume/mute carry over).\n"
+        "                          run one --control instance per\n"
+        "                          output (e.g. one per --audio-device) for independent volume. emits 'ended' on stdout when\n"
         "                          a non-looping clip finishes. an optional initial\n"
         "                          path is auto-looped at startup.\n"
         "\n"
@@ -116,20 +126,23 @@ static void print_usage(void)
         "  p / space               pause / resume\n"
         "  left / right            seek -/+ 1 minute\n"
         "  up / down               seek -/+ 5 minutes\n"
-        "  + / -                   volume up / down\n"
-        "  m                       mute / unmute\n"
+        "  1-%d                     select output (target for +/-/m below)\n"
+        "  + / -                   volume up / down (selected output only)\n"
+        "  m                       mute / unmute (selected output only)\n"
         "  i / o                   previous / next chapter\n"
+        "  [ / ]                   previous / next embedded subtitle track (selected output)\n"
+        "  s                       toggle subtitles on/off (selected output)\n"
+        "  j / k                   previous / next embedded audio track (selected output)\n"
         "  n                       skip to next playlist item\n"
         "  b                       go to previous playlist item\n"
         "  q / esc                 quit\n",
-        MAX_FILES
+        MAX_FILES, MAX_FILES
     );
 }
 
 static int parse_args(int argc, char *argv[], Options *opt)
 {
     memset(opt, 0, sizeof(*opt));
-    opt->vol              = 100.0f;
     opt->image_duration_s = 10.0f;
     opt->preroll_seek     = -1;
 
@@ -167,7 +180,14 @@ static int parse_args(int argc, char *argv[], Options *opt)
             case 'R': opt->recurse           = 1;            break;
             case 'n': opt->no_audio          = 1;            break;
             case 'D': opt->no_downmix        = 1;            break;
-            case 'v': opt->vol               = atof(optarg); break;
+            case 'v':
+                if (opt->vol_count < MAX_FILES)
+                    opt->vols[opt->vol_count++] = atof(optarg);
+                else
+                    fprintf(stderr,
+                            "zeroplay: too many --vol flags, ignoring '%s'\n",
+                            optarg);
+                break;
             case 'p': opt->start_pos         = atof(optarg); break;
             case 'a':
                 if (opt->audio_device_count < MAX_FILES)
@@ -233,8 +253,10 @@ static int parse_args(int argc, char *argv[], Options *opt)
     while (optind < argc && opt->path_count < MAX_FILES)
         opt->paths[opt->path_count++] = argv[optind++];
 
-    if (opt->vol < 0)   opt->vol = 0;
-    if (opt->vol > 200) opt->vol = 200;
+    for (int i = 0; i < opt->vol_count; i++) {
+        if (opt->vols[i] < 0)   opt->vols[i] = 0;
+        if (opt->vols[i] > 200) opt->vols[i] = 200;
+    }
     if (opt->image_duration_s < 0) opt->image_duration_s = 0;
 
     return 0;
@@ -370,12 +392,15 @@ typedef struct {
     pthread_t    dtid, datid, vtid, atid;
     int          pipeline_open;
     int          audio_active;
+    int          audio_track;   /* position in demux's audio track list */
 
     SubtitleContext  sub;
     Queue            sub_queue;
     pthread_t        stid;
     int              sub_active;
     int              sub_embedded;
+    int              sub_visible;   /* 0 = decoding but hidden (toggled off) */
+    int              sub_track;     /* position in demux's subtitle track list */
     const char      *last_sub_text;
 
     int          loop;
@@ -645,6 +670,17 @@ static const char *resolve_audio_device(const Options *opt, int output_idx)
     return NULL;
 }
 
+/* Which --vol applies to a given output: one value given applies to every
+ * output (legacy behaviour); otherwise values map to outputs by position,
+ * and an output past the end falls back to the default 100%. */
+static float resolve_vol(const Options *opt, int output_idx)
+{
+    if (opt->vol_count == 0) return 100.0f;
+    if (opt->vol_count == 1) return opt->vols[0];
+    if (output_idx < opt->vol_count) return opt->vols[output_idx];
+    return 100.0f;
+}
+
 static int player_open_video(PlayerContext *p, const char *filename,
                               const char *filename_audio,
                               const Options *opt)
@@ -675,6 +711,7 @@ static int player_open_video(PlayerContext *p, const char *filename,
         return -1;
 
     p->audio_active = 0;
+    p->audio_track  = p->demux.audio_selected;
     if (!p->no_audio) {
         AVStream *audio_stream = NULL;
         if (p->separate_audio && p->demux_audio.audio_stream_idx >= 0) {
@@ -688,6 +725,8 @@ static int player_open_video(PlayerContext *p, const char *filename,
         if (audio_stream && (audio_open(&p->audio, audio_stream,
                                          resolve_audio_device(opt, p->output_idx),
                                          &p->audio_queue,
+                                         p->no_downmix) == 0)) {
+            p->audio.volume = resolve_vol(opt, p->output_idx) / 100.0f;
                                          p->no_downmix,
                                          demux_stream_start_us(audio_stream,
                                           p->separate_audio
@@ -727,6 +766,8 @@ static int player_open_video(PlayerContext *p, const char *filename,
     /* ---- Subtitles ---- */
     p->sub_active    = 0;
     p->sub_embedded  = 0;
+    p->sub_visible   = 1;
+    p->sub_track     = 0;
     p->last_sub_text = NULL;
 
     const char *sub_path = opt->sub_path;
@@ -801,6 +842,137 @@ static void player_seek(PlayerContext *p, int64_t target_us)
     p->last_sub_text = SUB_UNKNOWN;
 
     player_threads_start(p);
+}
+
+/*
+ * Switch to another embedded subtitle track (delta = +1/-1, wrapping).
+ * Returns -1 if there is no other track (external .srt, or only one/zero
+ * embedded streams) and does nothing in that case.
+ *
+ * Reopening the subtitle decoder for a different native stream mid-playback
+ * races the demux thread, which keeps pushing packets for whichever stream
+ * subtitle_stream_idx currently names. The only safe way to repoint it is
+ * the same stop-everything/reseek/restart sequence player_seek() already
+ * uses for ordinary seeks, so this switch costs a seek-sized hiccup and
+ * resumes at the same position.
+ */
+static int player_switch_subtitle_track(PlayerContext *p, int delta)
+{
+    if (!p->pipeline_open || !p->sub_embedded) return -1;
+
+    int count = demux_subtitle_count(&p->demux);
+    if (count < 2) return -1;
+
+    int next = ((p->sub_track + delta) % count + count) % count;
+    if (next == p->sub_track) return -1;
+
+    int64_t resume_us = p->current_pts;
+
+    if (p->held_frame) { vdec_requeue_frame(&p->vdec, p->held_frame); p->held_frame = NULL; }
+    if (p->prev_frame) { vdec_requeue_frame(&p->vdec, p->prev_frame); p->prev_frame  = NULL; }
+
+    player_threads_stop(p);
+
+    subtitle_close(&p->sub);
+    demux_select_subtitle(&p->demux, next);
+    p->sub_track = next;
+
+    AVStream *sub_stream =
+        p->demux.fmt_ctx->streams[p->demux.subtitle_stream_idx];
+    if (subtitle_open(&p->sub, sub_stream, &p->sub_queue) != 0) {
+        fprintf(stderr, "subtitle: failed to open track %d\n", next);
+        p->sub_active   = 0;
+        p->sub_embedded = 0;
+        p->demux.subtitle_queue = NULL;
+    }
+
+    demux_seek(&p->demux, resume_us);
+    if (p->audio_active && p->separate_audio)
+        demux_seek(&p->demux_audio, resume_us);
+    vdec_flush(&p->vdec);
+    if (p->audio_active) audio_flush(&p->audio);
+    player_queues_reinit(p);
+
+    p->wall_start    = 0;
+    p->frame_count   = 0;
+    p->eos           = 0;
+    p->last_sub_text = NULL;
+
+    player_threads_start(p);
+
+    fprintf(stderr, "zeroplay[%d]: subtitle track %d/%d\n",
+            p->output_idx, p->sub_track + 1, count);
+    return 0;
+}
+
+/*
+ * Switch to another embedded audio track in the current file (delta =
+ * +1/-1, wrapping). Only applies when audio comes from the main file —
+ * not --no-audio, and not the separate-audio-file case (--audio paired
+ * with a second path), where there's only ever one audio stream to pick
+ * from anyway.
+ *
+ * Same stop-everything/reseek/restart cost as player_switch_subtitle_track
+ * and for the same reason: the demux thread can't be safely repointed at a
+ * different native stream while it's running. Volume and mute are saved
+ * and restored across the switch since audio_open() resets both to
+ * defaults.
+ */
+static int player_switch_audio_track(PlayerContext *p, int delta, const Options *opt)
+{
+    if (!p->pipeline_open || p->no_audio || p->separate_audio) return -1;
+
+    int count = demux_audio_count(&p->demux);
+    if (count < 2) return -1;
+
+    int next = ((p->audio_track + delta) % count + count) % count;
+    if (next == p->audio_track) return -1;
+
+    int64_t resume_us    = p->current_pts;
+    float   saved_volume = p->audio_active ? p->audio.volume : 1.0f;
+    int     saved_muted  = p->audio_active ? p->audio.muted  : 0;
+
+    if (p->held_frame) { vdec_requeue_frame(&p->vdec, p->held_frame); p->held_frame = NULL; }
+    if (p->prev_frame) { vdec_requeue_frame(&p->vdec, p->prev_frame); p->prev_frame  = NULL; }
+
+    player_threads_stop(p);
+
+    if (p->audio_active) audio_close(&p->audio);
+
+    demux_select_audio(&p->demux, next);
+    p->audio_track = next;
+
+    AVStream *audio_stream =
+        p->demux.fmt_ctx->streams[p->demux.audio_stream_idx];
+    p->audio_active = (audio_open(&p->audio, audio_stream,
+                                   resolve_audio_device(opt, p->output_idx),
+                                   &p->audio_queue, p->no_downmix) == 0);
+    if (p->audio_active) {
+        p->audio.volume = saved_volume;
+        p->audio.muted  = saved_muted;
+    } else {
+        fprintf(stderr, "audio: failed to open track %d\n", next);
+        /* Nobody will drain audio_queue — stop the demux thread from ever
+         * routing packets into it, or it blocks there forever. */
+        p->demux.audio_stream_idx = -1;
+    }
+
+    demux_seek(&p->demux, resume_us);
+    vdec_flush(&p->vdec);
+    if (p->audio_active) audio_flush(&p->audio);
+    if (p->sub_active)   subtitle_flush(&p->sub);
+    player_queues_reinit(p);
+
+    p->wall_start    = 0;
+    p->frame_count   = 0;
+    p->eos           = 0;
+    p->last_sub_text = NULL;
+
+    player_threads_start(p);
+
+    fprintf(stderr, "zeroplay[%d]: audio track %d/%d\n",
+            p->output_idx, p->audio_track + 1, count);
+    return 0;
 }
 
 static int show_image(PlayerContext *p, const char *path, DrmContext *drm, int64_t image_duration_us )
@@ -1011,11 +1183,19 @@ static int run_ws_mode(Options *opt)
                 paused = 0;
                 audio_started = 0;
 
+                /* cmd.url is opened as a playlist (single file, directory,
+                 * or .m3u/.txt) so next/previous can navigate it afterwards. */
                 char path[PLAYLIST_ITEM_PATH_SIZE];
-                char path_audio[PLAYLIST_ITEM_PATH_SIZE];
+                char path_audio[PLAYLIST_ITEM_PATH_SIZE] = "";
                 parse_separated_video_audio_url(cmd.url, path, path_audio);
 
-                if (player_open_video(&player, path, path_audio, opt) < 0) {
+                playlist_close(&player.playlist);
+                PlaylistItem *item = NULL;
+                if (playlist_open(&player.playlist, path, path_audio, opt->loop,
+                                   opt->shuffle, opt->recurse, opt->yt_quality) == 0)
+                    item = playlist_current(&player.playlist);
+
+                if (!item || player_open_video(&player, item->path, item->path_audio, opt) < 0) {
                     fprintf(stderr, "zeroplay: failed to open %s\n", cmd.url);
                     ws_shared_state_set_idle(&shared, 1);
                     ws_shared_state_set_url(&shared, NULL);
@@ -1025,7 +1205,40 @@ static int run_ws_mode(Options *opt)
                         audio_pause(&player.audio);
                     player_threads_start(&player);
                     ws_shared_state_set_idle(&shared, 0);
-                    ws_shared_state_set_url(&shared, cmd.url);
+                    ws_shared_state_set_url(&shared, item->path);
+                    ws_shared_state_set_paused(&shared, 0);
+                }
+                break;
+            }
+            case CMD_NEXT:
+            case CMD_PREV: {
+                int is_next = (cmd.type == CMD_NEXT);
+                int ok = is_next ? (playlist_advance(&player.playlist) == 0)
+                                   : (playlist_prev(&player.playlist) == 0);
+                if (!ok) {
+                    fprintf(stderr, "zeroplay: no %s item in playlist\n",
+                            is_next ? "next" : "previous");
+                    break;
+                }
+
+                PlaylistItem *item = playlist_current(&player.playlist);
+                if (!item) break;
+
+                player_close_pipeline(&player);
+                paused = 0;
+                audio_started = 0;
+
+                if (player_open_video(&player, item->path, item->path_audio, opt) < 0) {
+                    fprintf(stderr, "zeroplay: failed to open %s\n", item->path);
+                    ws_shared_state_set_idle(&shared, 1);
+                    ws_shared_state_set_url(&shared, NULL);
+                    ws_shared_state_set_position(&shared, -1.0);
+                } else {
+                    if (player.audio_active)
+                        audio_pause(&player.audio);
+                    player_threads_start(&player);
+                    ws_shared_state_set_idle(&shared, 0);
+                    ws_shared_state_set_url(&shared, item->path);
                     ws_shared_state_set_paused(&shared, 0);
                 }
                 break;
@@ -1079,6 +1292,32 @@ static int run_ws_mode(Options *opt)
                     fprintf(stderr, "zeroplay: seek to %.1fs\n", target_us / 1e6);
                 }
                 break;
+            case CMD_SUB_NEXT:
+            case CMD_SUB_PREV: {
+                int delta = (cmd.type == CMD_SUB_NEXT) ? 1 : -1;
+                if (player_switch_subtitle_track(&player, delta) < 0)
+                    fprintf(stderr, "zeroplay: no other subtitle track\n");
+                break;
+            }
+            case CMD_SUB_ON:
+            case CMD_SUB_OFF: {
+                int want_on = (cmd.type == CMD_SUB_ON);
+                if (player.sub_active) {
+                    player.sub_visible = want_on;
+                    if (!want_on)
+                        drm_subtitle_update(&drm, player.output_idx, NULL);
+                    player.last_sub_text = NULL;
+                }
+                fprintf(stderr, "zeroplay: subtitles %s\n", want_on ? "on" : "off");
+                break;
+            }
+            case CMD_AUDIO_NEXT:
+            case CMD_AUDIO_PREV: {
+                int delta = (cmd.type == CMD_AUDIO_NEXT) ? 1 : -1;
+                if (player_switch_audio_track(&player, delta, opt) < 0)
+                    fprintf(stderr, "zeroplay: no other audio track\n");
+                break;
+            }
             default:
                 break;
             }
@@ -1119,7 +1358,7 @@ static int run_ws_mode(Options *opt)
         p->current_pts = frame->pts_us - p->vdec.stream_start_us;
         ws_shared_state_set_position(&shared, frame->pts_us / 1e6);
 
-        if (p->sub_active) {
+        if (p->sub_active && p->sub_visible) {
             const char *sub = subtitle_get_active(&p->sub, p->current_pts);
             if (sub != p->last_sub_text) {
                 drm_subtitle_update(&drm, p->output_idx, sub);
@@ -1262,19 +1501,31 @@ static int run_control_mode(Options *opt)
     printf("ready\n");
     fflush(stdout);
 
-    /* Optional initial path is auto-looped so the screen is live immediately. */
+    /* Optional initial path is auto-looped so the screen is live immediately.
+     * It's opened as a playlist (single file, directory, or .m3u/.txt) so
+     * next/previous can navigate it right away, same as a "load" command. */
     if (opt->path_count > 0) {
-        PlaylistItemType type = type_from_ext(opt->paths[0]);
+        char path[PLAYLIST_ITEM_PATH_SIZE];
+        char path_audio[PLAYLIST_ITEM_PATH_SIZE] = "";
+        parse_separated_video_audio_url(opt->paths[0], path, path_audio);
 
-        if(type == ITEM_IMAGE){
-            if (show_image(&player, opt->paths[0], &drm, 0) < 0) {
-                fprintf(stderr, "zeroplay: failed to open initial image '%s'\n", opt->paths[0]);
-                current_path[0] = '\0';
-            }else{
-                play_image = 1;
+        PlaylistItem *item = NULL;
+        if (playlist_open(&player.playlist, path, path_audio, opt->loop,
+                           opt->shuffle, opt->recurse, opt->yt_quality) == 0)
+            item = playlist_current(&player.playlist);
+
+        if (!item) {
+            fprintf(stderr, "zeroplay: failed to open initial path '%s'\n", opt->paths[0]);
+        } else if (item->type == ITEM_IMAGE) {
+            if (show_image(&player, item->path, &drm, 0) < 0) {
+                fprintf(stderr, "zeroplay: failed to open initial image '%s'\n", item->path);
+            } else {
+                play_image   = 1;
+                current_loop = 1;
             }
-        } else{
-            parse_separated_video_audio_url(opt->paths[0], current_path, current_audio);
+        } else {
+            snprintf(current_path,  sizeof(current_path),  "%s", item->path);
+            snprintf(current_audio, sizeof(current_audio), "%s", item->path_audio);
             if (player_open_video(&player, current_path, current_audio, opt) == 0) {
                 if (player.audio_active) audio_pause(&player.audio);
                 player_threads_start(&player);
@@ -1299,7 +1550,6 @@ static int run_control_mode(Options *opt)
             if ((strcmp(cmd, "load") == 0 || strcmp(cmd, "loadloop") == 0
                  || strcmp(cmd, "loadp") == 0 || strcmp(cmd, "loadploop") == 0)
                     && arg && *arg) {
-                PlaylistItemType type = type_from_ext(arg);
                 int loop          = (strcmp(cmd, "loadloop") == 0 || strcmp(cmd, "loadploop") == 0);
                 int start_paused  = (cmd[4] == 'p');
 
@@ -1307,13 +1557,29 @@ static int run_control_mode(Options *opt)
                 paused        = start_paused;
                 audio_started = 0;
 
-                if(type == ITEM_IMAGE){
+                /* arg is opened as a playlist (single file, directory, or
+                 * .m3u/.txt) so next/previous can navigate it afterwards. */
+                char path[PLAYLIST_ITEM_PATH_SIZE];
+                char path_audio[PLAYLIST_ITEM_PATH_SIZE] = "";
+                parse_separated_video_audio_url(arg, path, path_audio);
+
+                playlist_close(&player.playlist);
+                PlaylistItem *item = NULL;
+                if (playlist_open(&player.playlist, path, path_audio, opt->loop,
+                                   opt->shuffle, opt->recurse, opt->yt_quality) == 0)
+                    item = playlist_current(&player.playlist);
+
+                if (!item) {
+                    fprintf(stderr, "zeroplay: failed to open '%s'\n", arg);
+                    current_path[0] = '\0';
+                    current_loop    = 0;
+                } else if (item->type == ITEM_IMAGE) {
                     int64_t image_duration_us = loop ? 0: player.image_duration_us;
 
                     current_loop = loop;
-                    if (show_image(&player, arg, &drm, image_duration_us) == 0) {
+                    if (show_image(&player, item->path, &drm, image_duration_us) == 0) {
                         fprintf(stderr, "zeroplay[%d]: showing '%s'\n",
-                                player.output_idx, basename(arg));
+                                player.output_idx, basename(item->path));
 
                         play_image = 1;
                     }
@@ -1325,7 +1591,8 @@ static int run_control_mode(Options *opt)
                     player.loop_seamless = loop && opt->loop_seamless;
 
                     play_image = 0;
-                    parse_separated_video_audio_url(arg, current_path, current_audio);
+                    snprintf(current_path,  sizeof(current_path),  "%s", item->path);
+                    snprintf(current_audio, sizeof(current_audio), "%s", item->path_audio);
                     if (player_open_video(&player, current_path, current_audio, opt) < 0) {
                         fprintf(stderr, "zeroplay: failed to open '%s'\n", current_path);
                         current_path[0] = '\0';
@@ -1338,6 +1605,46 @@ static int run_control_mode(Options *opt)
                         fprintf(stderr, "zeroplay: %s%s %s\n",
                                 loop ? "loadloop" : "load",
                                 start_paused ? " paused" : "", current_path);
+                    }
+                }
+            } else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "previous") == 0) {
+                int is_next = (strcmp(cmd, "next") == 0);
+                int ok = is_next ? (playlist_advance(&player.playlist) == 0)
+                                  : (playlist_prev(&player.playlist) == 0);
+                if (!ok) {
+                    fprintf(stderr, "zeroplay: no %s item in playlist\n",
+                            is_next ? "next" : "previous");
+                    continue;
+                }
+
+                PlaylistItem *item = playlist_current(&player.playlist);
+                if (!item) continue;
+
+                player_close_pipeline(&player);
+                audio_started = 0;
+
+                if (item->type == ITEM_IMAGE) {
+                    int64_t image_duration_us = current_loop ? 0 : player.image_duration_us;
+                    if (show_image(&player, item->path, &drm, image_duration_us) == 0) {
+                        fprintf(stderr, "zeroplay[%d]: showing '%s'\n",
+                                player.output_idx, basename(item->path));
+                        play_image = 1;
+                    } else {
+                        fprintf(stderr, "zeroplay: failed to decode image '%s'\n", item->path);
+                    }
+                } else {
+                    play_image = 0;
+                    snprintf(current_path,  sizeof(current_path),  "%s", item->path);
+                    snprintf(current_audio, sizeof(current_audio), "%s", item->path_audio);
+                    if (player_open_video(&player, current_path, current_audio, opt) == 0) {
+                        if (player.audio_active) audio_pause(&player.audio);
+                        player_threads_start(&player);
+                        fprintf(stderr, "zeroplay[%d]: playing '%s'\n",
+                                player.output_idx, basename(current_path));
+                    } else {
+                        fprintf(stderr, "zeroplay: failed to open '%s'\n", current_path);
+                        current_path[0] = '\0';
+                        current_loop    = 0;
                     }
                 }
             } else if (strcmp(cmd, "osd") == 0 && arg && *arg) {
@@ -1384,6 +1691,41 @@ static int run_control_mode(Options *opt)
                     if (player.audio_active && audio_started)
                         audio_resume(&player.audio);
                 }
+            } else if (strcmp(cmd, "vol") == 0) {
+                if (!arg || !*arg) {
+                    fprintf(stderr, "zeroplay: vol requires a level 0-200\n");
+                    continue;
+                }
+                float level = atof(arg);
+                if (level < 0)   level = 0;
+                if (level > 200) level = 200;
+                if (player.audio_active) player.audio.volume = level / 100.0f;
+                fprintf(stderr, "zeroplay[%d]: volume %.0f%%\n",
+                        player.output_idx, level);
+            } else if (strcmp(cmd, "mute") == 0) {
+                if (player.audio_active) player.audio.muted = 1;
+                fprintf(stderr, "zeroplay[%d]: muted\n", player.output_idx);
+            } else if (strcmp(cmd, "unmute") == 0) {
+                if (player.audio_active) player.audio.muted = 0;
+                fprintf(stderr, "zeroplay[%d]: unmuted\n", player.output_idx);
+            } else if (strcmp(cmd, "subnext") == 0 || strcmp(cmd, "subprev") == 0) {
+                int delta = (strcmp(cmd, "subnext") == 0) ? 1 : -1;
+                if (player_switch_subtitle_track(&player, delta) < 0)
+                    fprintf(stderr, "zeroplay: no other subtitle track\n");
+            } else if (strcmp(cmd, "audionext") == 0 || strcmp(cmd, "audioprev") == 0) {
+                int delta = (strcmp(cmd, "audionext") == 0) ? 1 : -1;
+                if (player_switch_audio_track(&player, delta, opt) < 0)
+                    fprintf(stderr, "zeroplay: no other audio track\n");
+            } else if (strcmp(cmd, "subon") == 0 || strcmp(cmd, "suboff") == 0) {
+                int want_on = (strcmp(cmd, "subon") == 0);
+                if (player.sub_active) {
+                    player.sub_visible = want_on;
+                    if (!want_on && !osd_visible)
+                        drm_subtitle_update(&drm, player.output_idx, NULL);
+                    player.last_sub_text = NULL;
+                }
+                fprintf(stderr, "zeroplay[%d]: subtitles %s\n",
+                        player.output_idx, want_on ? "on" : "off");
             } else if (strcmp(cmd, "stop") == 0) {
                 player_close_pipeline(&player);
                 current_loop    = 0;
@@ -1525,7 +1867,7 @@ static int run_control_mode(Options *opt)
             }
         }
 
-        if (p->sub_active) {
+        if (p->sub_active && p->sub_visible) {
             const char *sub = subtitle_get_active(&p->sub, p->current_pts);
             if (sub != p->last_sub_text) {
                 if (!osd_visible)
@@ -1647,6 +1989,7 @@ int main(int argc, char *argv[])
 
     int paused = 0;
     int quit   = 0;
+    int selected_output = 0;  /* which output +/-/m apply to; switch with 1-4 */
 
     while (!quit) {
         if (g_signal_quit) { quit = 1; break; }
@@ -1654,6 +1997,15 @@ int main(int argc, char *argv[])
         int key = key_poll();
 
         if (key == 'q' || key == 'Q' || key == 27) { quit = 1; break; }
+
+        if (key >= '1' && key <= '0' + MAX_FILES) {
+            int idx = key - '1';
+            if (idx < opened) {
+                selected_output = idx;
+                fprintf(stderr, "zeroplay: output %d selected (vol/mute target)\n",
+                        selected_output);
+            }
+        }
 
         if (key == 'p' || key == 'P' || key == ' ') {
             paused = !paused;
@@ -1675,29 +2027,47 @@ int main(int argc, char *argv[])
         }
 
         if (key == '+' || key == '=') {
-            for (int i = 0; i < opened; i++)
-                if (players[i].audio_active) {
-                    float v = audio_volume_up(&players[i].audio);
-                    if (i == 0)
-                        fprintf(stderr, "zeroplay: volume %.0f%%\n", v * 100.0f);
-                }
+            if (players[selected_output].audio_active) {
+                float v = audio_volume_up(&players[selected_output].audio);
+                fprintf(stderr, "zeroplay[%d]: volume %.0f%%\n",
+                        selected_output, v * 100.0f);
+            }
         }
         if (key == '-' || key == '_') {
-            for (int i = 0; i < opened; i++)
-                if (players[i].audio_active) {
-                    float v = audio_volume_down(&players[i].audio);
-                    if (i == 0)
-                        fprintf(stderr, "zeroplay: volume %.0f%%\n", v * 100.0f);
-                }
+            if (players[selected_output].audio_active) {
+                float v = audio_volume_down(&players[selected_output].audio);
+                fprintf(stderr, "zeroplay[%d]: volume %.0f%%\n",
+                        selected_output, v * 100.0f);
+            }
         }
         if (key == 'm' || key == 'M') {
-            for (int i = 0; i < opened; i++)
-                if (players[i].audio_active) {
-                    int muted = audio_toggle_mute(&players[i].audio);
-                    if (i == 0)
-                        fprintf(stderr, "zeroplay: %s\n",
-                                muted ? "muted" : "unmuted");
-                }
+            if (players[selected_output].audio_active) {
+                int muted = audio_toggle_mute(&players[selected_output].audio);
+                fprintf(stderr, "zeroplay[%d]: %s\n",
+                        selected_output, muted ? "muted" : "unmuted");
+            }
+        }
+
+        if (key == '[' || key == ']') {
+            int delta = (key == ']') ? 1 : -1;
+            if (player_switch_subtitle_track(&players[selected_output], delta) < 0)
+                fprintf(stderr, "zeroplay[%d]: no other subtitle track\n", selected_output);
+        }
+        if (key == 'j' || key == 'k') {
+            int delta = (key == 'k') ? 1 : -1;
+            if (player_switch_audio_track(&players[selected_output], delta, &opt) < 0)
+                fprintf(stderr, "zeroplay[%d]: no other audio track\n", selected_output);
+        }
+        if (key == 's' || key == 'S') {
+            PlayerContext *sp = &players[selected_output];
+            if (sp->sub_active) {
+                sp->sub_visible = !sp->sub_visible;
+                if (!sp->sub_visible)
+                    drm_subtitle_update(&drm, sp->output_idx, NULL);
+                sp->last_sub_text = NULL;
+                fprintf(stderr, "zeroplay[%d]: subtitles %s\n",
+                        selected_output, sp->sub_visible ? "on" : "off");
+            }
         }
 
         if (key == 'n' || key == 'N') {
@@ -1833,7 +2203,7 @@ int main(int argc, char *argv[])
 
             p->current_pts = frame->pts_us - p->vdec.stream_start_us;
 
-            if (p->sub_active) {
+            if (p->sub_active && p->sub_visible) {
                 const char *sub = subtitle_get_active(&p->sub, p->current_pts);
                 if (sub != p->last_sub_text) {
                     drm_subtitle_update(&drm, p->output_idx, sub);

@@ -225,6 +225,9 @@ loop. Directories and single files are not re-scanned this way.
 | `+` / `=` | Volume up 10% |
 | `-` | Volume down 10% |
 | `m` | Mute / unmute |
+| `[` / `]` | Previous / next embedded subtitle track |
+| `s` | Toggle subtitles on/off |
+| `j` / `k` | Previous / next embedded audio track |
 | `n` | Next playlist item |
 | `b` | Previous playlist item |
 | `i` / `o` | Previous / next chapter |
@@ -238,7 +241,9 @@ ZeroPlay renders subtitles via a DRM overlay plane — composited by the display
 
 - **Auto-detection** — a `.srt` file with the same name as the video is loaded automatically
 - **Explicit file** — use `--sub subtitles.srt`
-- **Embedded** — MKV files with embedded SRT/subrip subtitle tracks work automatically
+- **Embedded** — MKV files with embedded SRT/subrip subtitle tracks work automatically; the first track found plays by default
+- **Multiple tracks** — cycle through embedded subtitle tracks with `[` / `]` (or `subnext`/`subprev` in control/WebSocket mode); switching re-seeks to the current position, so expect a brief hiccup
+- **Show/hide** — toggle with `s` (or `subon`/`suboff` in control/WebSocket mode) without unloading the track
 - **Font** — DejaVu Sans Bold 36px when `libfreetype-dev` is installed; built-in bitmap font otherwise
 
 ---
@@ -271,6 +276,13 @@ Use `--yt-quality` to set the maximum stream height. The default is 480p which w
 ZeroPlay auto-detects the HDMI audio device and routes through the `hdmi:` ALSA device, which uses the IEC958 plugin chain built into vc4-hdmi. Using `plughw:` directly bypasses this chain and produces noise.
 
 The hardware's native sample rate is probed at startup to avoid pitch distortion from resampling.
+
+**Multiple audio tracks** — MKV/AVI files with more than one embedded audio track (dubs,
+commentary) play the first one by default. Cycle through the rest with `j` / `k` (or
+`audionext`/`audioprev` in control/WebSocket mode); volume and mute carry over across the
+switch. Like subtitle track switching, this re-seeks to the current position, so expect a
+brief hiccup. Doesn't apply when audio comes from a separate file (paired path) — there's
+only ever one track to pick from there.
 
 ```bash
 # Override the audio device
@@ -359,11 +371,19 @@ zeroplay --ws-url ws://backend.local:8080/ws --device-token <token>
 
 | Command | Fields | Description |
 |---|---|---|
-| `load` | `url` | Load and play a media URL |
+| `load` | `url` | Load and play a media URL, directory, or `.m3u`/`.txt` playlist |
+| `next` | — | Advance to the next item in the playlist loaded by `load` |
+| `previous` | — | Go back to the previous item in the playlist loaded by `load` |
 | `play` | — | Resume |
 | `pause` | — | Pause |
 | `stop` | — | Stop and unload |
 | `seek` | `positionMs` | Seek to position in milliseconds |
+| `subnext` | — | Switch to the next embedded subtitle track (wraps); re-seeks to the current position |
+| `subprev` | — | Switch to the previous embedded subtitle track (wraps); re-seeks to the current position |
+| `subon` | — | Show subtitles without unloading the track |
+| `suboff` | — | Hide subtitles without unloading the track |
+| `audionext` | — | Switch to the next embedded audio track (wraps); re-seeks to the current position |
+| `audioprev` | — | Switch to the previous embedded audio track (wraps); re-seeks to the current position |
 
 Reconnects automatically with exponential backoff (1s → 30s).
 
@@ -383,15 +403,28 @@ If an initial path is given it auto-loops at startup so the screen is live immed
 
 | Command | Description |
 |---|---|
-| `load <path>` | Play a file once, emit `ended` on stdout at end |
-| `loadloop <path>` | Play a file, seamlessly re-looping at end |
-| `loadp <path>` | Load a file once (paused), emit `ended` on stdout at end |
-| `loadploop <path>` | Load a file (paused), seamlessly re-looping at end |
+| `load <path>` | Play a file, directory, or `.m3u`/`.txt` playlist once, emit `ended` on stdout at end |
+| `loadloop <path>` | Play a file/playlist, seamlessly re-looping the current clip at end |
+| `loadp <path>` | Load a file/playlist once (paused), emit `ended` on stdout at end |
+| `loadploop <path>` | Load a file/playlist (paused), seamlessly re-looping the current clip at end |
+| `next` | Advance to the next item in the playlist loaded by `load` |
+| `previous` | Go back to the previous item in the playlist loaded by `load` |
 | `pause` | Pause playback |
 | `resume` | Resume playback |
+| `vol <0-200>` | Set volume as a percentage |
+| `mute` | Mute audio |
+| `unmute` | Unmute audio |
+| `subnext` | Switch to the next embedded subtitle track (wraps); re-seeks to the current position |
+| `subprev` | Switch to the previous embedded subtitle track (wraps); re-seeks to the current position |
+| `subon` | Show subtitles without unloading the track |
+| `suboff` | Hide subtitles without unloading the track |
+| `audionext` | Switch to the next embedded audio track (wraps); re-seeks to the current position |
+| `audioprev` | Switch to the previous embedded audio track (wraps); re-seeks to the current position |
 | `stop` | Stop and hold last frame |
 | `seek` | `positionMs` | Seek to position in milliseconds, emit `seeked posInMs` on seek completed |
 | `quit` | Exit cleanly |
+
+Run one `--control` instance per output (e.g. one per `--audio-device`) to give each its own independent playlist and volume.
 
 ### Events (stdout)
 

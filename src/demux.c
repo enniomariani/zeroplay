@@ -38,7 +38,11 @@ int demux_open(DemuxContext *ctx, const char *filename,
     ctx->fmt_ctx             = NULL;
     ctx->video_stream_idx    = -1;
     ctx->audio_stream_idx    = -1;
+    ctx->audio_count         = 0;
+    ctx->audio_selected      = 0;
     ctx->subtitle_stream_idx = -1;
+    ctx->subtitle_count      = 0;
+    ctx->subtitle_selected   = 0;
     ctx->duration_us         = 0;
     ctx->video_queue         = video_queue;
     ctx->audio_queue         = audio_queue;
@@ -129,13 +133,19 @@ int demux_open(DemuxContext *ctx, const char *filename,
             par->codec_id == AV_CODEC_ID_H264)
             ctx->video_stream_idx = (int)i;
 
-        if (par->codec_type == AVMEDIA_TYPE_AUDIO &&
-            ctx->audio_stream_idx == -1)
-            ctx->audio_stream_idx = (int)i;
+        if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
+            if (ctx->audio_count < DEMUX_MAX_AUDIO_STREAMS)
+                ctx->audio_indices[ctx->audio_count++] = (int)i;
+            if (ctx->audio_stream_idx == -1)
+                ctx->audio_stream_idx = (int)i;
+        }
 
-        if (par->codec_type == AVMEDIA_TYPE_SUBTITLE &&
-            ctx->subtitle_stream_idx == -1)
-            ctx->subtitle_stream_idx = (int)i;
+        if (par->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+            if (ctx->subtitle_count < DEMUX_MAX_SUBTITLE_STREAMS)
+                ctx->subtitle_indices[ctx->subtitle_count++] = (int)i;
+            if (ctx->subtitle_stream_idx == -1)
+                ctx->subtitle_stream_idx = (int)i;
+        }
     }
 
     if (separate_audio) {
@@ -646,6 +656,34 @@ int demux_seek(DemuxContext *ctx, int64_t target_us, int preroll)
 int demux_has_subtitles(DemuxContext *ctx)
 {
     return ctx->subtitle_stream_idx >= 0;
+}
+
+int demux_subtitle_count(DemuxContext *ctx)
+{
+    return ctx->subtitle_count;
+}
+
+int demux_select_subtitle(DemuxContext *ctx, int which)
+{
+    if (which < 0 || which >= ctx->subtitle_count)
+        return -1;
+    ctx->subtitle_stream_idx = ctx->subtitle_indices[which];
+    ctx->subtitle_selected   = which;
+    return 0;
+}
+
+int demux_audio_count(DemuxContext *ctx)
+{
+    return ctx->audio_count;
+}
+
+int demux_select_audio(DemuxContext *ctx, int which)
+{
+    if (which < 0 || which >= ctx->audio_count)
+        return -1;
+    ctx->audio_stream_idx = ctx->audio_indices[which];
+    ctx->audio_selected   = which;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
